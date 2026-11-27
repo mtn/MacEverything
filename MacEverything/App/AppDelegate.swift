@@ -7,19 +7,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var launchAtLoginItem: NSMenuItem?
     private var mcpMenuItems: [MCPClient: NSMenuItem] = [:]
-    private var cachedSearchWindow: NSWindow?
+    var openSearchScene: (() -> Void)?
+    private var presentingReopenedWindow = false
+    private var rebuildWhenSearchWindowOpens = false
 
     private var mainSearchWindow: NSWindow? {
-        // SwiftUI may create the window after the launch callback has run.
-        if cachedSearchWindow == nil {
-            cachedSearchWindow = NSApp.windows.first { $0.title == "MacEverything" }
-        }
-        return cachedSearchWindow
+        NSApp.windows.first { $0.title == "MacEverything" }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
         MacSearchBridge.initializeLogger()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(searchWindowDidBecomeKey(_:)),
+            name: NSWindow.didBecomeKeyNotification, object: nil
+        )
 
         let shouldMinimize = Self.shouldStartMinimized()
 
@@ -125,10 +127,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func showSearchWindow() {
-        guard let window = mainSearchWindow else {
-            AppLogger.warn("App", "Search window unavailable when asked to show it")
+        if let window = mainSearchWindow {
+            presentSearchWindow(window)
             return
         }
+        guard let openSearchScene else {
+            AppLogger.warn("App", "Search scene unavailable when asked to show it")
+            return
+        }
+        presentingReopenedWindow = true
+        NSApp.activate(ignoringOtherApps: true)
+        openSearchScene()
+    }
+
+    @objc private func searchWindowDidBecomeKey(_ notification: Notification) {
+        guard presentingReopenedWindow,
+              let window = notification.object as? NSWindow,
+              window === mainSearchWindow else { return }
+        presentSearchWindow(window)
+    }
+
+    private func presentSearchWindow(_ window: NSWindow) {
+        presentingReopenedWindow = false
         // NSEvent.mouseLocation and NSScreen frames both use AppKit coordinates.
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
             ?? window.screen ?? NSScreen.main
@@ -144,11 +164,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         NotificationCenter.default.post(name: .searchPopupShown, object: window)
+        if rebuildWhenSearchWindowOpens {
+            rebuildWhenSearchWindowOpens = false
+            NotificationCenter.default.post(name: .rebuildIndex, object: nil)
+        }
     }
 
     @objc private func rebuildIndex() {
+        rebuildWhenSearchWindowOpens = true
         showSearchWindow()
-        NotificationCenter.default.post(name: .rebuildIndex, object: nil)
     }
 
     @objc private func openShortcutSettings() {

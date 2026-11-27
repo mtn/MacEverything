@@ -4,9 +4,12 @@ import SwiftUI
 struct MacEverythingApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @ObservedObject private var searchOptions = SearchOptions.shared
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        Window("MacEverything", id: "main") {
+        let openWindow = openWindow
+        appDelegate.openSearchScene = { openWindow(id: "main") }
+        return Window("MacEverything", id: "main") {
             ContentView()
         }
         .windowStyle(.hiddenTitleBar)
