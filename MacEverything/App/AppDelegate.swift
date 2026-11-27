@@ -7,7 +7,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
     private var launchAtLoginItem: NSMenuItem?
     private var mcpMenuItems: [MCPClient: NSMenuItem] = [:]
-    private(set) var mainSearchWindow: NSWindow?
+    private var cachedSearchWindow: NSWindow?
+
+    private var mainSearchWindow: NSWindow? {
+        // SwiftUI may create the window after the launch callback has run.
+        if cachedSearchWindow == nil {
+            cachedSearchWindow = NSApp.windows.first { $0.title == "MacEverything" }
+        }
+        return cachedSearchWindow
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
@@ -17,7 +25,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Delay by one frame to let SwiftUI create the window
         DispatchQueue.main.async { [weak self] in
-            self?.mainSearchWindow = NSApp.windows.first { $0.title == "MacEverything" }
             if shouldMinimize {
                 self?.hideSearchWindow()
             } else {
@@ -118,7 +125,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func showSearchWindow() {
-        guard let window = mainSearchWindow else { return }
+        guard let window = mainSearchWindow else {
+            AppLogger.warn("App", "Search window unavailable when asked to show it")
+            return
+        }
         // NSEvent.mouseLocation and NSScreen frames both use AppKit coordinates.
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
             ?? window.screen ?? NSScreen.main
