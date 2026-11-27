@@ -489,6 +489,15 @@ private:
 
     std::shared_ptr<IndexWAL> wal_;
     std::atomic<uint64_t> compactionGen_{0};
+    uint64_t recordGeneration_{0}; // protected by mutex_; invalidates obsolete snapshots
+    // Only the active event working set is cached, not another all-files index.
+    struct HotPathEntry {
+        uint32_t index;
+        FileRecord metadata;
+    };
+    std::unordered_map<std::string, HotPathEntry> hotPathIndex_;
+    uint64_t hotPathGeneration_{0};
+    HotPathEntry* lookupHotPath(const std::string& lowerPath);
 
     // Phase 2 two-stage startup: trigram indices built in background
     std::atomic<bool> phase2Pending_{false};

@@ -107,9 +107,9 @@ static void testPagedIncrementalFlush() {
     updated.devId = 1;
     engine->updateByPath("/data/f1024.txt", std::move(updated));
 
-    // updateByPath tombstones old record (page 1) and appends new at end (page 3)
+    // A metadata-only update retains its identity and dirties only its own page.
     auto dirtyPages = engine->getDirtyPageNumbers();
-    check(dirtyPages.size() == 2, "P32-2: 2 dirty pages after update (old page + new append page)");
+    check(dirtyPages.size() == 1, "P32-2: 1 dirty page after in-place metadata update");
     // Verify page 1 (old record) is dirty
     bool hasPage1 = false;
     for (auto p : dirtyPages) { if (p == 1) hasPage1 = true; }
@@ -375,13 +375,13 @@ static void testPagedAdaptiveInterval() {
     engine->updateByPath("/data/a5120.txt", std::move(upd2));
 
     auto dirtyPages = engine->getDirtyPageNumbers();
-    check(dirtyPages.size() == 3, "P32-6: 3 dirty pages (page 0, 5, and 10 for appended records)");
+    check(dirtyPages.size() == 2, "P32-6: only pages 0 and 5 dirtied by metadata updates");
 
-    // With 3/11 pages dirty (~27%), should be in the high range (> 0.1)
+    // With 2/10 pages dirty (20%), remain in the mid-range (> 0.1)
     double totalPages = (engine->liveRecordCount() + SearchEngine::kRecordsPerPage - 1) / SearchEngine::kRecordsPerPage;
     double dirtyRatio = static_cast<double>(dirtyPages.size()) / totalPages;
     check(dirtyRatio > 0.1 && dirtyRatio <= 0.3,
-          "P32-6: dirty ratio ~27% in mid-range (should yield 150s interval)");
+          "P32-6: dirty ratio 20% in mid-range");
 
     fs::remove_all(tmpDir);
 }

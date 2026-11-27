@@ -19,6 +19,7 @@ void SearchEngine::loadRecordsV6(StringPool&& origNamePool,
                                   std::vector<uint64_t>&& inodes,
                                   std::vector<int32_t>&& devIds) {
     std::unique_lock lock(mutex_);
+    ++recordGeneration_;
 
     uint32_t n = origNamePool.entryCount();
 
@@ -127,8 +128,10 @@ void SearchEngine::completePhase2() {
     std::vector<uint32_t> snapPathIndices;
     uint32_t snapPathPoolSize;
     uint32_t snapSize;
+    uint64_t snapGeneration;
     {
         std::shared_lock lock(mutex_);
+        snapGeneration = recordGeneration_;
         snapTypes = types_;
         snapModTimes = modTimes_;
         snapNamePool = namePool_;
@@ -150,12 +153,17 @@ void SearchEngine::completePhase2() {
     // Swap under unique lock and replay mutations that occurred during build
     {
         std::unique_lock lock(mutex_);
+        if (recordGeneration_ != snapGeneration) {
+            LOG_INFO("SearchEngine", "Discarded obsolete Phase 2 snapshot after index replacement");
+            return;
+        }
 
         nameTrigramIndex_ = std::move(trigramIndex);
         pathTrigramIndex_ = std::move(pathTrigramIndex);
         pathIdxToRecords_ = std::move(pathIdxToRecords);
         recentCache_ = std::move(recentCache);
         extensionIndex_ = std::move(extensionIndex);
+        phase2Pending_.store(false, std::memory_order_release);
 
         // Replay records added during Phase 2 build
         uint32_t currentSize = static_cast<uint32_t>(types_.size());
@@ -170,6 +178,14 @@ void SearchEngine::completePhase2() {
             replayCount++;
         }
 
+        // Replay in-place metadata changes into the snapshot-derived recent cache.
+        for (uint32_t i = 0; i < snapSize && i < types_.size(); ++i) {
+            if (types_[i] != 0 && snapTypes[i] != 0 && modTimes_[i] != snapModTimes[i]) {
+                removeFromRecentCache(i, static_cast<time_t>(snapModTimes[i]));
+                addToRecentCache(i, static_cast<time_t>(modTimes_[i]));
+            }
+        }
+
         // Replay tombstones: records that were live in snapshot but deleted during build
         for (uint32_t i = 0; i < snapSize; i++) {
             if (i >= types_.size()) break;
@@ -177,7 +193,8 @@ void SearchEngine::completePhase2() {
                 // Was live in snapshot, now tombstoned — trigram was built, need to remove
                 // The trigram entry points at index i which is now tombstoned.
                 // Query-time type==0 check will filter it, but we can clean up explicitly.
-                removeTrigramsForRecord(i);  // Safe: namePool_[i] is tombstoned, this is a no-op
+                removeTrigramsForRecord(i);  // Tombstoned names are filtered during query evaluation.
+                removeFromRecentCache(i, static_cast<time_t>(snapModTimes[i]));
             }
         }
 

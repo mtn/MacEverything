@@ -46,15 +46,7 @@ class HotkeyManager {
             var eventSpec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
                                           eventKind: UInt32(kEventHotKeyPressed))
             InstallEventHandler(GetApplicationEventTarget(), { _, event, _ -> OSStatus in
-                let mainWindow = NSApp.windows.first { $0.title == "MacEverything" }
-                if NSApp.isActive, let window = mainWindow, window.isVisible {
-                    NSApp.hide(nil)
-                } else {
-                    NSApp.activate(ignoringOtherApps: true)
-                    if let window = mainWindow {
-                        window.makeKeyAndOrderFront(nil)
-                    }
-                }
+                AppDelegate.shared?.toggleWindow()
                 return noErr
             }, 1, &eventSpec, nil, &eventHandlerRef)
         }

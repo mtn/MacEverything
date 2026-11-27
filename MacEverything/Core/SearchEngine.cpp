@@ -55,6 +55,8 @@ void SearchEngine::pushRecord(FileRecord&& rec) {
 
 void SearchEngine::loadRecords(std::vector<FileRecord>&& records) {
     std::unique_lock lock(mutex_);
+    ++recordGeneration_;
+    phase2Pending_.store(false, std::memory_order_release);
 
     const size_t n = records.size();
 
@@ -184,6 +186,8 @@ void SearchEngine::loadRecordsV5(std::vector<FileRecord>&& records,
                                   StringPool&& pathDict,
                                   StringPool&& lowerPathDict) {
     std::unique_lock lock(mutex_);
+    ++recordGeneration_;
+    phase2Pending_.store(false, std::memory_order_release);
 
     const size_t n = records.size();
 
@@ -347,6 +351,7 @@ uint32_t SearchEngine::addRecord(FileRecord&& record) {
     (void)nameIdx; // nameIdx == idx since namePool_ grows in lockstep
     pathIndices_.push_back(pIdx);
     pathIndex_[lowerFull] = idx;
+    hotPathIndex_.erase(lowerFull);
 
     // Update trigram index
     addTrigramsForRecord(idx, namePool_.data(idx), namePool_.length(idx));
@@ -434,72 +439,108 @@ uint32_t SearchEngine::batchRescanPrefix(const std::string& pathPrefix,
     // Remove trigrams incrementally for each tombstoned record.
     std::string lowerPrefix = me::toLower(pathPrefix);
     uint32_t removed = 0;
-    for (auto it = pathIndex_.begin(); it != pathIndex_.end(); ) {
-        const auto& path = it->first;
-        if (path.size() >= lowerPrefix.size() &&
-            path.compare(0, lowerPrefix.size(), lowerPrefix) == 0 &&
-            (path.size() == lowerPrefix.size() || path[lowerPrefix.size()] == '/')) {
-            uint32_t idx = it->second;
+    std::vector<uint32_t> oldIndices;
+    auto matches = [&](std::string_view path) {
+        return lowerPrefix == "/" || path == lowerPrefix ||
+            (path.size() > lowerPrefix.size() && path.compare(0, lowerPrefix.size(), lowerPrefix) == 0 && path[lowerPrefix.size()] == '/');
+    };
+    if (phase2Pending_.load(std::memory_order_acquire)) {
+        for (const auto& [path, idx] : pathIndex_) if (matches(path)) oldIndices.push_back(idx);
+    } else {
+        auto exact = pathIndex_.find(lowerPrefix);
+        if (exact != pathIndex_.end()) oldIndices.push_back(exact->second);
+        for (uint32_t p = 0; p < lowerPathPool_.entryCount() && p < pathIdxToRecords_.size(); ++p) {
+            if (!matches(lowerPathPool_.view(p))) continue;
+            for (uint32_t idx : pathIdxToRecords_[p]) if (idx < types_.size() && types_[idx] != 0) oldIndices.push_back(idx);
+        }
+    }
+    std::unordered_set<uint32_t> retained;
+    retained.reserve(freshRecords.size());
+    for (const auto& record : freshRecords) {
+        auto existing = pathIndex_.find(me::toLower(makeFullPath(record.path, record.name)));
+        if (existing != pathIndex_.end()) retained.insert(existing->second);
+    }
+    std::erase_if(oldIndices, [&](uint32_t idx) { return retained.contains(idx); });
 
-            // Write WAL Remove entry for each removed path
-            if (wal_) {
-                std::string fullPath = makeFullPath(pathPool_.str(pathIndices_[idx]), origNamePool_.str(idx));
-                wal_->append(WALOp::Remove, fullPath);
-            }
-
-            removeTrigramsForRecord(idx);
-            removePathTrigramsForRecord(idx);
-            removeExtensionForRecord(idx);
+    // Broad subtree replacement must prune postings once, not shift large
+    // vectors separately for every removed filename.
+    bool bulkRemoval = oldIndices.size() >= 64;
+    for (uint32_t idx : oldIndices) {
+        if (idx >= types_.size() || types_[idx] == 0) continue;
+        std::string fullPath = makeFullPath(pathPool_.str(pathIndices_[idx]), origNamePool_.str(idx));
+        if (bulkRemoval) {
+            if (wal_) wal_->append(WALOp::Remove, fullPath);
             tombstoneAt(idx);
+            pathIndex_.erase(me::toLower(fullPath));
             liveCount_.fetch_sub(1, std::memory_order_relaxed);
-            it = pathIndex_.erase(it);
-            removed++;
-        } else {
-            ++it;
+            ++removed;
+        } else if (removeByPathUnlocked(fullPath)) {
+            ++removed;
         }
     }
+    if (bulkRemoval) {
+        auto dead = [&](uint32_t idx) { return idx >= types_.size() || types_[idx] == 0; };
+        for (auto& [key, postings] : nameTrigramIndex_) std::erase_if(postings, dead);
+        for (auto& [key, postings] : extensionIndex_) std::erase_if(postings, dead);
+        for (auto& postings : pathIdxToRecords_) std::erase_if(postings, dead);
+    }
 
-    // ── Phase 2: Add fresh records with incremental trigram insertion ──
     for (auto& record : freshRecords) {
-        uint32_t newIdx = static_cast<uint32_t>(types_.size());
         std::string fullPath = makeFullPath(record.path, record.name);
-        std::string lower = me::toLower(record.name);
-
-        if (wal_) wal_->append(WALOp::Update, fullPath, record);
-
-        uint32_t pIdx = internPath(record.path);
-        if (pIdx >= pathIdxToRecords_.size()) {
-            ensurePathTrigramsForPathIdx(pIdx);
-        }
-        record.path.clear();
-        record.path.shrink_to_fit();
-
-        origNamePool_.append(record.name);
-        pushRecord(std::move(record));
-        namePool_.append(lower);
-        pathIndices_.push_back(pIdx);
-        pathIndex_[me::toLower(fullPath)] = newIdx;
-        addTrigramsForRecord(newIdx, namePool_.data(newIdx), namePool_.length(newIdx));
-        addPathTrigramsForRecord(newIdx);
-        addExtensionForRecord(newIdx);
-        if (newIdx / kRecordsPerPage >= dirtyPages_.size()) {
-            dirtyPages_.resize(newIdx / kRecordsPerPage + 1, false);
-        }
-        markPageDirty(newIdx);
-        liveCount_.fetch_add(1, std::memory_order_relaxed);
+        updateByPathUnlocked(fullPath, std::move(record));
     }
-
-    // ── Phase 3: Rebuild recent cache ──
-    rebuildRecentCache();
+    if (removed > 0) rebuildRecentCache();
 
     return removed;
 }
 
+SearchEngine::HotPathEntry* SearchEngine::lookupHotPath(const std::string& lowerPath) {
+    if (hotPathGeneration_ != recordGeneration_) {
+        hotPathIndex_.clear();
+        hotPathGeneration_ = recordGeneration_;
+    }
+    auto cached = hotPathIndex_.find(lowerPath);
+    if (cached != hotPathIndex_.end() && cached->second.index < types_.size() && types_[cached->second.index] != 0) return &cached->second;
+    auto found = pathIndex_.find(lowerPath);
+    if (found == pathIndex_.end()) return nullptr;
+    if (hotPathIndex_.size() >= 4096) hotPathIndex_.clear();
+    uint32_t idx = found->second;
+    FileRecord metadata{origNamePool_.str(idx), pathPool_.str(pathIndices_[idx]), types_[idx], sizes_[idx],
+        static_cast<time_t>(modTimes_[idx]), inodes_[idx], devIds_[idx]};
+    auto [entry, inserted] = hotPathIndex_.insert_or_assign(lowerPath, HotPathEntry{idx, std::move(metadata)});
+    (void)inserted;
+    return &entry->second;
+}
+
 void SearchEngine::updateByPathUnlocked(const std::string& fullPath, FileRecord&& updated) {
+    std::string lowerFullPath = me::toLower(fullPath);
+    HotPathEntry* cached = lookupHotPath(lowerFullPath);
+    if (cached) {
+        uint32_t idx = cached->index;
+        const auto& metadata = cached->metadata;
+        if (metadata.name == updated.name && metadata.path == updated.path) {
+            if (metadata.type == updated.type && metadata.size == updated.size &&
+                metadata.modTime == updated.modTime && metadata.inode == updated.inode && metadata.devId == updated.devId) return;
+            if (wal_) wal_->append(WALOp::Update, fullPath, updated);
+            time_t oldModTime = metadata.modTime;
+            types_[idx] = updated.type;
+            sizes_[idx] = updated.size;
+            modTimes_[idx] = updated.modTime;
+            inodes_[idx] = updated.inode;
+            devIds_[idx] = updated.devId;
+            markPageDirty(idx);
+            if (oldModTime != updated.modTime) {
+                removeFromRecentCache(idx, oldModTime);
+                addToRecentCache(idx, updated.modTime);
+            }
+            cached->metadata = updated;
+            return;
+        }
+    }
     if (wal_) wal_->append(WALOp::Update, fullPath, updated);
 
-    // Remove old record if exists (case-insensitive lookup)
-    auto it = pathIndex_.find(me::toLower(fullPath));
+    // Actual filename/path changes still replace the old identity.
+    auto it = pathIndex_.find(lowerFullPath);
     if (it != pathIndex_.end()) {
         uint32_t idx = it->second;
         time_t oldModTime = static_cast<time_t>(modTimes_[idx]);
@@ -549,13 +590,20 @@ void SearchEngine::updateByPath(const std::string& fullPath, FileRecord&& update
 
 void SearchEngine::batchMutate(std::vector<MutationOp>&& ops) {
     if (ops.empty()) return;
-    std::unique_lock lock(mutex_);
-    for (auto& op : ops) {
-        if (op.type == MutationOp::REMOVE) {
-            removeByPathUnlocked(op.path);
-        } else {
-            updateByPathUnlocked(op.path, std::move(op.record));
+    // Keep event order but allow searches between small publication batches.
+    for (size_t first = 0; first < ops.size(); first += 1) {
+        std::unique_lock lock(mutex_);
+        size_t last = std::min(first + 1, ops.size());
+        for (size_t i = first; i < last; ++i) {
+            auto& op = ops[i];
+            if (op.type == MutationOp::REMOVE) {
+                removeByPathUnlocked(op.path);
+            } else {
+                updateByPathUnlocked(op.path, std::move(op.record));
+            }
         }
+        lock.unlock();
+        if (ops.size() > 1) std::this_thread::yield();
     }
 }
 
@@ -573,10 +621,12 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
     StringPool snapPathPool;
     std::unordered_map<std::string, uint32_t> snapPathIndex;
     uint32_t snapSize;
+    uint64_t snapRecordGeneration;
     {
         std::shared_lock lock(mutex_);
         uint32_t live = liveCount_.load(std::memory_order_relaxed);
         if (live == types_.size()) return {}; // nothing to compact
+        snapRecordGeneration = recordGeneration_;
         snapTypes = types_;
         snapSizes = sizes_;
         snapModTimes = modTimes_;
@@ -669,6 +719,7 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
     // number of mutations that occurred during Phase 2 (~milliseconds).
     {
         std::unique_lock lock(mutex_);
+        if (recordGeneration_ != snapRecordGeneration) return {};
 
         // Move out current (mutated-during-Phase2) state
         auto oldTypes = std::move(types_);
@@ -703,6 +754,30 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
         pathIdxToRecords_ = std::move(cdPathIdxToRecords);
         extensionIndex_ = std::move(cdExtensionIndex);
         recentCache_ = std::move(cdRecentCache);
+        phase2Pending_.store(false, std::memory_order_release);
+
+        // Metadata-only updates preserve IDs, so replay their current columns too.
+        // Scan compact SoA columns sequentially; touch the hash remap only for
+        // identities actually changed during the out-of-lock build.
+        for (uint32_t oldIdx = 0; oldIdx < snapSize && oldIdx < oldTypes.size(); ++oldIdx) {
+            if (oldTypes[oldIdx] == 0) continue;
+            if (oldTypes[oldIdx] == snapTypes[oldIdx] && oldSizes[oldIdx] == snapSizes[oldIdx] &&
+                oldModTimes[oldIdx] == snapModTimes[oldIdx] && oldInodes[oldIdx] == snapInodes[oldIdx] &&
+                oldDevIds[oldIdx] == snapDevIds[oldIdx]) continue;
+            auto mapped = remap.find(oldIdx);
+            if (mapped == remap.end()) continue;
+            uint32_t newIdx = mapped->second;
+            time_t oldMod = static_cast<time_t>(modTimes_[newIdx]);
+            types_[newIdx] = oldTypes[oldIdx];
+            sizes_[newIdx] = oldSizes[oldIdx];
+            modTimes_[newIdx] = oldModTimes[oldIdx];
+            inodes_[newIdx] = oldInodes[oldIdx];
+            devIds_[newIdx] = oldDevIds[oldIdx];
+            if (oldMod != oldModTimes[oldIdx]) {
+                removeFromRecentCache(newIdx, oldMod);
+                addToRecentCache(newIdx, static_cast<time_t>(oldModTimes[oldIdx]));
+            }
+        }
 
         // Replay new records appended during Phase 2
         uint32_t replayedAdds = 0;
@@ -738,8 +813,8 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
         // Replay tombstones: paths in snapshot but removed during Phase 2
         uint32_t replayedDeletes = 0;
         for (auto& [path, snapIdx] : snapPathIndex) {
-            if (oldPathIndex.find(path) != oldPathIndex.end()) continue;
-            // This path was deleted during Phase 2
+            if (snapIdx < oldTypes.size() && oldTypes[snapIdx] != 0) continue;
+            // This record was deleted or replaced during Phase 2
             auto it = remap.find(snapIdx);
             if (it == remap.end()) continue; // was already tombstoned in snapshot
             uint32_t newIdx = it->second;
@@ -749,7 +824,8 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
                 removeExtensionForRecord(newIdx);
                 time_t oldMod = static_cast<time_t>(modTimes_[newIdx]);
                 tombstoneAt(newIdx);
-                pathIndex_.erase(path);
+                auto currentPath = pathIndex_.find(path);
+                if (currentPath != pathIndex_.end() && currentPath->second == newIdx) pathIndex_.erase(currentPath);
                 removeFromRecentCache(newIdx, oldMod);
                 cdLiveCount--;
                 replayedDeletes++;
@@ -758,6 +834,7 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
 
         liveCount_.store(cdLiveCount, std::memory_order_relaxed);
         compactionGen_.fetch_add(1, std::memory_order_relaxed);
+        ++recordGeneration_;
 
         LOG_INFO("SearchEngine", "COW compaction done: replayed " << replayedAdds
                  << " adds, " << replayedDeletes << " deletes, live=" << cdLiveCount);
@@ -771,6 +848,7 @@ std::unordered_map<uint32_t, uint32_t> SearchEngine::compactRecords() {
 
 void SearchEngine::attachWAL(std::shared_ptr<IndexWAL> wal) {
     std::unique_lock lock(mutex_);
+    hotPathIndex_.clear();
     wal_ = std::move(wal);
 }
 

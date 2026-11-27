@@ -135,6 +135,7 @@ void SearchEngine::buildTrigramIndex() {
 }
 
 void SearchEngine::addTrigramsForRecord(uint32_t idx, const char* data, uint16_t len) {
+    if (phase2Pending_.load(std::memory_order_acquire)) return;
     auto trigrams = ContentIndex::extractTrigrams(std::string(data, len));
     // P-2 fix: sort+unique instead of unordered_set
     std::sort(trigrams.begin(), trigrams.end());
@@ -149,6 +150,7 @@ void SearchEngine::addTrigramsForRecord(uint32_t idx, const char* data, uint16_t
 }
 
 void SearchEngine::removeTrigramsForRecord(uint32_t idx) {
+    if (phase2Pending_.load(std::memory_order_acquire)) return;
     if (idx >= namePool_.entryCount() || !namePool_.isLive(idx)) return;
     // Recompute trigrams from namePool_ instead of storing per-record lists
     auto trigrams = ContentIndex::extractTrigrams(std::string(namePool_.data(idx), namePool_.length(idx)));
@@ -205,6 +207,7 @@ void SearchEngine::buildExtensionIndex() {
 }
 
 void SearchEngine::addExtensionForRecord(uint32_t idx) {
+    if (phase2Pending_.load(std::memory_order_acquire)) return;
     if (idx >= namePool_.entryCount() || !namePool_.isLive(idx)) return;
     std::string ext = extractExtFromName(namePool_.data(idx), namePool_.length(idx));
     if (ext.empty()) return;
@@ -214,6 +217,7 @@ void SearchEngine::addExtensionForRecord(uint32_t idx) {
 }
 
 void SearchEngine::removeExtensionForRecord(uint32_t idx) {
+    if (phase2Pending_.load(std::memory_order_acquire)) return;
     if (idx >= namePool_.entryCount() || !namePool_.isLive(idx)) return;
     std::string ext = extractExtFromName(namePool_.data(idx), namePool_.length(idx));
     if (ext.empty()) return;
@@ -280,6 +284,7 @@ void SearchEngine::rebuildPathIdxToRecords() {
 }
 
 void SearchEngine::addPathTrigramsForRecord(uint32_t idx) {
+    if (phase2Pending_.load(std::memory_order_acquire)) return;
     if (idx >= pathIndices_.size()) return;
     uint32_t pi = pathIndices_[idx];
     // Ensure pathIdxToRecords_ is large enough
@@ -292,6 +297,7 @@ void SearchEngine::addPathTrigramsForRecord(uint32_t idx) {
 }
 
 void SearchEngine::removePathTrigramsForRecord(uint32_t idx) {
+    if (phase2Pending_.load(std::memory_order_acquire)) return;
     if (idx >= pathIndices_.size()) return;
     uint32_t pi = pathIndices_[idx];
     if (pi >= pathIdxToRecords_.size()) return;
@@ -303,6 +309,7 @@ void SearchEngine::removePathTrigramsForRecord(uint32_t idx) {
 }
 
 void SearchEngine::ensurePathTrigramsForPathIdx(uint32_t pathIdx) {
+    if (phase2Pending_.load(std::memory_order_acquire)) return;
     // Check if this pathIdx already has entries in pathTrigramIndex_
     std::string lowerPath = lowerPathPool_.str(pathIdx);
     auto trigrams = ContentIndex::extractTrigrams(lowerPath);

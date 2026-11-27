@@ -2,6 +2,7 @@ import Cocoa
 import ServiceManagement
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    static weak var shared: AppDelegate?
     private var hotkeyManager: HotkeyManager?
     private var statusItem: NSStatusItem?
     private var launchAtLoginItem: NSMenuItem?
@@ -9,6 +10,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private(set) var mainSearchWindow: NSWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.shared = self
         MacSearchBridge.initializeLogger()
 
         let shouldMinimize = Self.shouldStartMinimized()
@@ -17,8 +19,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.async { [weak self] in
             self?.mainSearchWindow = NSApp.windows.first { $0.title == "MacEverything" }
             if shouldMinimize {
-                self?.mainSearchWindow?.orderOut(nil)
-                NSApp.hide(nil)
+                self?.hideSearchWindow()
+            } else {
+                self?.showSearchWindow()
             }
         }
         hotkeyManager = HotkeyManager()
@@ -97,18 +100,44 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Menu Actions
 
-    @objc private func toggleWindow() {
-        if let window = mainSearchWindow, window.isVisible {
-            NSApp.hide(nil)
+    @objc func toggleWindow() {
+        if mainSearchWindow?.isVisible == true && NSApp.isActive {
+            hideSearchWindow()
         } else {
-            NSApp.activate(ignoringOtherApps: true)
-            mainSearchWindow?.makeKeyAndOrderFront(nil)
+            showSearchWindow()
         }
     }
 
-    @objc private func rebuildIndex() {
+    func hideSearchWindow() {
+        // Do not hide independent settings/help windows along with the popup.
+        mainSearchWindow?.orderOut(nil)
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        hideSearchWindow()
+    }
+
+    func showSearchWindow() {
+        guard let window = mainSearchWindow else { return }
+        // NSEvent.mouseLocation and NSScreen frames both use AppKit coordinates.
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) }
+            ?? window.screen ?? NSScreen.main
+        if let frame = screen?.visibleFrame {
+            let size = NSSize(width: min(800, frame.width), height: min(520, frame.height))
+            window.minSize = NSSize(width: min(600, size.width), height: min(400, size.height))
+            window.setFrame(NSRect(x: frame.midX - size.width / 2,
+                                   y: frame.midY - size.height / 2,
+                                   width: size.width, height: size.height), display: true)
+        }
+        window.level = .floating
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .fullScreenDisallowsTiling]
         NSApp.activate(ignoringOtherApps: true)
-        mainSearchWindow?.makeKeyAndOrderFront(nil)
+        window.makeKeyAndOrderFront(nil)
+        NotificationCenter.default.post(name: .searchPopupShown, object: window)
+    }
+
+    @objc private func rebuildIndex() {
+        showSearchWindow()
         NotificationCenter.default.post(name: .rebuildIndex, object: nil)
     }
 

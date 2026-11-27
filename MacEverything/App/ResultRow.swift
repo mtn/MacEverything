@@ -58,6 +58,8 @@ final class FileIconCache {
 struct ResultRow: View {
     let item: FileItem
     let hints: [HighlightHint]
+    var isSelected: Bool = false
+    var onSelect: (() -> Void)?
     @State private var isHovered = false
 
     var body: some View {
@@ -88,7 +90,7 @@ struct ResultRow: View {
         .padding(.horizontal, 6)
         .background(
             RoundedRectangle(cornerRadius: 6)
-                .fill(isHovered ? Color.accentColor.opacity(0.12) : Color.clear)
+                .fill((isSelected || isHovered) ? Color.accentColor.opacity(isSelected ? 0.22 : 0.12) : Color.clear)
         )
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -112,6 +114,7 @@ struct ResultRow: View {
             }
         }
         .onTapGesture(count: 1) {
+            onSelect?()
             if NSEvent.modifierFlags.contains(.command) {
                 revealInFinder(item)
             }
@@ -136,15 +139,7 @@ struct ResultRow: View {
     }
 
     private func openFile(_ item: FileItem) {
-        let fullPath = item.path + "/" + item.name
-        if item.type == 5 {
-            let url = URL(fileURLWithPath: fullPath)
-            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
-        } else {
-            if !NSWorkspace.shared.open(URL(fileURLWithPath: fullPath)) {
-                NSSound.beep()
-            }
-        }
+        SearchViewModel.open(item)
     }
 
     private func revealInFinder(_ item: FileItem) {

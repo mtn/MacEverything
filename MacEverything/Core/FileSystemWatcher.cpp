@@ -1,4 +1,5 @@
 #include "FileSystemWatcher.h"
+#include "PathUtils.h"
 #include "Logger.h"
 #include <cstring>
 
@@ -153,7 +154,7 @@ void FileSystemWatcher::fseventsCallback(
         char pathBuf[PATH_MAX];
         if (!CFStringGetCString(cfPath, pathBuf, sizeof(pathBuf), kCFStringEncodingUTF8)) continue;
 
-        std::string pathStr(pathBuf);
+        std::string pathStr = PathUtils::normalizeIndexPath(pathBuf);
 
         // Filter out noisy system paths
         if (pathStr.find("/.Spotlight-V100/") != std::string::npos) continue;
@@ -166,29 +167,17 @@ void FileSystemWatcher::fseventsCallback(
         // (path is inside an exclusion directory)
         bool excluded = false;
         for (const auto& ep : watcher->exclusionPaths_) {
-            if (pathStr.size() >= ep.size() && pathStr.compare(0, ep.size(), ep) == 0) {
+            if (ep.empty()) continue;
+            if (pathStr == ep || (pathStr.size() > ep.size() && pathStr.compare(0, ep.size(), ep) == 0 && pathStr[ep.size()] == '/')) {
                 excluded = true;
                 break;
             }
         }
         if (excluded) continue;
 
-        // Detect journal truncation — need full rescan.
-        // Skip MustScanSubDirs events whose path is an ancestor of an excluded
-        // directory: these are typically triggered by the app's own cache writes
-        // (e.g., path="/Users/.../Library/Caches/" is ancestor of the excluded
-        // ".../Library/Caches/com.maceverything.app").
+        // A coalesced ancestor event can cover unrelated user files; never drop it
+        // merely because it also contains the application's excluded cache.
         if (flags & kFSEventStreamEventFlagMustScanSubDirs) {
-            bool isExcludedAncestor = false;
-            for (const auto& ep : watcher->exclusionPaths_) {
-                if (ep.size() > pathStr.size() &&
-                    ep.compare(0, pathStr.size(), pathStr) == 0) {
-                    isExcludedAncestor = true;
-                    break;
-                }
-            }
-            if (isExcludedAncestor) continue;
-
             watcher->journalTruncated_.store(true, std::memory_order_relaxed);
             // Signal early abort so replay waiter doesn't block for the full timeout
             if (watcher->earlyAbortSem_) {

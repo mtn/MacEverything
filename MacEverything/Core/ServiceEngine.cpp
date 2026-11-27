@@ -217,15 +217,8 @@ void ServiceEngine::startIncremental(StartupCallback completion) {
             uint32_t count = engine->liveRecordCount();
             if (completion) completion(count, false);
 
-            // Dispatch Phase 2: build trigram indices in background
-            if (engine->isPhase2Pending()) {
-                dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                    if (this->shuttingDown_.load(std::memory_order_acquire)) return;
-                    auto eng = this->safeEngine();
-                    if (eng) eng->completePhase2();
-                });
-            }
-
+            // Decide replay versus full replacement before building derived indices.
+            // Otherwise an obsolete Phase 2 snapshot can overwrite a fresh scan.
             this->backgroundSyncEngine(engine, sharedPersistence, lastEventId, incrementalStart, indexLoadDone);
             return;
         }
@@ -282,6 +275,7 @@ void ServiceEngine::backgroundSyncEngine(
 
         auto watcherForReplay = std::make_unique<FileSystemWatcher>("replay");
         auto* watcherPtr = watcherForReplay.get();
+        watcherPtr->setExclusionPaths({config_.cachePath, config_.logPath});
 
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
@@ -316,6 +310,13 @@ void ServiceEngine::backgroundSyncEngine(
             this->isSyncing_.store(false, std::memory_order_relaxed);
             this->startMonitoring();
             sharedPersistence->startAutoCompaction(300.0, this->watcher_);
+            if (engine->isPhase2Pending()) {
+                dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    if (this->shuttingDown_.load(std::memory_order_acquire)) return;
+                    engine->completePhase2();
+                    if (this->onIndexChanged) this->onIndexChanged();
+                });
+            }
 
             dispatch_group_async(this->backgroundGroup_, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 if (this->shuttingDown_.load(std::memory_order_acquire)) return;

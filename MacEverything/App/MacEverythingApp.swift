@@ -9,8 +9,8 @@ struct MacEverythingApp: App {
         Window("MacEverything", id: "main") {
             ContentView()
         }
-        .windowStyle(.titleBar)
-        .defaultSize(width: 800, height: 600)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 800, height: 520)
         .commands {
             CommandMenu("Search") {
                 Toggle("Regex", isOn: $searchOptions.isRegex)
@@ -61,6 +61,7 @@ struct MacEverythingApp: App {
 }
 
 extension Notification.Name {
+    static let searchPopupShown = Notification.Name("searchPopupShown")
     static let rebuildIndex = Notification.Name("rebuildIndex")
 }
 
@@ -69,6 +70,7 @@ class ContentSettingsWindowController {
     private var window: NSWindow?
 
     func showWindow() {
+        AppDelegate.shared?.hideSearchWindow()
         if let existing = window, existing.isVisible {
             existing.makeKeyAndOrderFront(nil)
             return
@@ -90,6 +92,7 @@ class ShortcutSettingsWindowController {
     private var window: NSWindow?
 
     func showWindow() {
+        AppDelegate.shared?.hideSearchWindow()
         if let existing = window, existing.isVisible {
             existing.makeKeyAndOrderFront(nil)
             return
@@ -111,6 +114,7 @@ class SearchSyntaxHelpWindowController {
     private var window: NSWindow?
 
     func showWindow() {
+        AppDelegate.shared?.hideSearchWindow()
         if let existing = window, existing.isVisible {
             existing.makeKeyAndOrderFront(nil)
             return

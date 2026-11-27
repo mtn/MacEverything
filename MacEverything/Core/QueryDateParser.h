@@ -194,9 +194,11 @@ private:
         localtime_r(&now, &t);
         t.tm_mon = 0; t.tm_mday = 1;
         t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
+        t.tm_isdst = -1;
         time_t start = mktime(&t);
         t.tm_mon = 11; t.tm_mday = 31;
         t.tm_hour = 23; t.tm_min = 59; t.tm_sec = 59;
+        t.tm_isdst = -1;
         time_t end = mktime(&t);
         return {start, end};
     }
@@ -208,9 +210,11 @@ private:
         t.tm_year -= 1;
         t.tm_mon = 0; t.tm_mday = 1;
         t.tm_hour = 0; t.tm_min = 0; t.tm_sec = 0;
+        t.tm_isdst = -1;
         time_t start = mktime(&t);
         t.tm_mon = 11; t.tm_mday = 31;
         t.tm_hour = 23; t.tm_min = 59; t.tm_sec = 59;
+        t.tm_isdst = -1;
         time_t end = mktime(&t);
         return {start, end};
     }

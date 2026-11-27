@@ -1,4 +1,5 @@
 #include "DirectoryScanner.h"
+#include "PathUtils.h"
 #include "Logger.h"
 #include <sys/attr.h>
 #include <sys/vnode.h>
@@ -131,6 +132,7 @@ void DirectoryScanner::workerThread(int threadIndex) {
 
 void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, int threadIndex) {
     if (cancelled_.load(std::memory_order_relaxed)) return;
+    const std::string indexPath = PathUtils::normalizeIndexPath(dirPath);
 
     int dirfd = open(dirPath.c_str(), O_RDONLY | O_DIRECTORY);
     if (dirfd < 0) {
@@ -164,9 +166,8 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
         int retcount = getattrlistbulk(dirfd, &attrList, buffer, ATTR_BUF_SIZE, FSOPT_NOFOLLOW);
 
         if (retcount == -1) {
-            if (errno == EACCES || errno == EPERM) {
-                stats_.errorCount.fetch_add(1, std::memory_order_relaxed);
-            }
+            if (errno == EINTR) continue;
+            stats_.errorCount.fetch_add(1, std::memory_order_relaxed);
             break;
         }
         if (retcount == 0) {
@@ -241,6 +242,8 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
 
             // Skip entries with errors
             if (error != 0) {
+                // A failed entry makes a reconciliation snapshot incomplete.
+                stats_.errorCount.fetch_add(1, std::memory_order_relaxed);
                 entry = nextEntry;
                 continue;
             }
@@ -283,19 +286,19 @@ void DirectoryScanner::scanDirectory(const std::string& dirPath, char* buffer, i
                     }
 
                     stats_.dirCount.fetch_add(1, std::memory_order_relaxed);
-                    threadResults_[threadIndex].push_back({name, dirPath,
+                    threadResults_[threadIndex].push_back({name, indexPath,
                         static_cast<uint8_t>(isAppBundle ? 5 : 2),
                         0, modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
                 }
             } else if (objtype == VREG) {
                 stats_.fileCount.fetch_add(1, std::memory_order_relaxed);
-                threadResults_[threadIndex].push_back({name, dirPath, 1, static_cast<uint64_t>(datalength), modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
+                threadResults_[threadIndex].push_back({name, indexPath, 1, static_cast<uint64_t>(datalength), modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
             } else if (objtype == VLNK) {
                 stats_.symlinkCount.fetch_add(1, std::memory_order_relaxed);
-                threadResults_[threadIndex].push_back({name, dirPath, 3, 0, modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
+                threadResults_[threadIndex].push_back({name, indexPath, 3, 0, modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
             } else {
                 stats_.otherCount.fetch_add(1, std::memory_order_relaxed);
-                threadResults_[threadIndex].push_back({name, dirPath, 4, 0, modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
+                threadResults_[threadIndex].push_back({name, indexPath, 4, 0, modtime.tv_sec, fileid, static_cast<int32_t>(devid)});
             }
 
             entry = nextEntry;

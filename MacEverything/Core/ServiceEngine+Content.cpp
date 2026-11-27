@@ -15,6 +15,16 @@ void ServiceEngine::setupContentPersistence() {
     auto engine = safeEngine();
     if (!contentIndex || !engine) return;
 
+    if (contentIndex->getExtensions().empty()) {
+        auto previous = safeContentPersistence();
+        if (previous) previous->stopAutoCompactionAndWait();
+        setContentPersistence(nullptr);
+        auto persistence = safePersistence();
+        if (persistence) persistence->setContentIndexPersistence(nullptr);
+        LOG_INFO("ServiceEngine", "Content persistence skipped: content indexing disabled");
+        return;
+    }
+
     std::string cacheDir = config_.cachePath;
     fs::create_directories(cacheDir);
 
@@ -28,7 +38,7 @@ void ServiceEngine::setupContentPersistence() {
     // Prune content entries whose fileIndex no longer points to a regular file
     // in the search engine.  This handles accumulated drift from search engine
     // compactions that remapped indices after the content base file was saved.
-    {
+    if (contentIndex->indexedFileCount() > 0) {
         uint32_t total = engine->recordCount();
         std::unordered_set<uint32_t> validFileIndices;
         validFileIndices.reserve(total);
@@ -67,6 +77,11 @@ void ServiceEngine::startContentIndexing() {
     auto engine = safeEngine();
     auto contentIndex = safeContentIndex();
     if (!engine || !contentIndex) return;
+    if (contentIndex->getExtensions().empty()) {
+        LOG_INFO("ServiceEngine", "Content indexing disabled: no file extensions selected");
+        if (onContentIndexComplete) onContentIndexComplete(contentIndex->indexedFileCount());
+        return;
+    }
 
     isContentIndexing_.store(true, std::memory_order_relaxed);
     cancelContentIndexing_.store(false, std::memory_order_relaxed);
@@ -220,7 +235,7 @@ void ServiceEngine::updateContentForPath(
     std::shared_ptr<SearchEngine> engine)
 {
     auto contentIndex = safeContentIndex();
-    if (!engine || !contentIndex) return;
+    if (!engine || !contentIndex || contentIndex->getExtensions().empty()) return;
 
     auto contentPersistence = safeContentPersistence();
 

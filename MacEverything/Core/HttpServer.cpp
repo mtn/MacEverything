@@ -195,9 +195,15 @@ void HttpServer::acceptLoop() {
 }
 
 void HttpServer::handleConnection(int clientFd) {
-    // Set recv timeout to prevent a slow client from blocking the accept loop
-    struct timeval tv{5, 0}; // 5 seconds
+    // A disconnected local client must never terminate the GUI with SIGPIPE.
+    int noSigPipe = 1;
+    if (::setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe)) != 0) {
+        ::close(clientFd);
+        return;
+    }
+    struct timeval tv{5, 0};
     ::setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     // Read request headers + partial body (up to 8KB initial read)
     char buf[8192];
@@ -244,6 +250,7 @@ void HttpServer::handleConnection(int clientFd) {
     size_t remaining = response.size();
     while (remaining > 0) {
         ssize_t sent = ::send(clientFd, data, remaining, 0);
+        if (sent < 0 && errno == EINTR) continue;
         if (sent <= 0) break;
         data += sent;
         remaining -= static_cast<size_t>(sent);

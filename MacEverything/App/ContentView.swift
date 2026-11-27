@@ -27,7 +27,9 @@ struct ContentView: View {
                             return true
                         }
                         return false
-                    }
+                    },
+                    onMove: { viewModel.moveSelection($0) },
+                    onEnter: { viewModel.openFirstResult() }
                 )
                 .frame(height: 36)
                 .onChange(of: viewModel.searchText) {
@@ -115,7 +117,7 @@ struct ContentView: View {
             Divider()
 
             // Results list
-            if viewModel.isScanning {
+            if viewModel.isScanning && viewModel.displayItems.isEmpty {
                 VStack(spacing: 12) {
                     Spacer()
                     ProgressView()
@@ -201,6 +203,7 @@ struct ContentView: View {
                     Spacer()
                 }
             } else {
+                ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         if viewModel.showingRecent && !viewModel.displayItems.isEmpty {
@@ -224,7 +227,9 @@ struct ContentView: View {
                             .padding(.vertical, 4)
                         }
                         ForEach(viewModel.displayItems) { item in
-                            ResultRow(item: item, hints: viewModel.highlightHints)
+                            ResultRow(item: item, hints: viewModel.highlightHints,
+                                      isSelected: viewModel.selectedPath == item.id,
+                                      onSelect: { viewModel.selectedPath = item.id })
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
                                 .id(item.id)
@@ -249,6 +254,10 @@ struct ContentView: View {
                 .id(scrollViewID)
                 .accessibilityIdentifier("fileResultsList")
                 .animation(.easeInOut(duration: 0.25), value: viewModel.showingRecent)
+                .onChange(of: viewModel.selectedPath) {
+                    if let path = viewModel.selectedPath { proxy.scrollTo(path) }
+                }
+                }
 
                 if viewModel.totalMatches > 0 {
                     HStack {
@@ -264,6 +273,10 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 600, minHeight: 400)
+        .onReceive(NotificationCenter.default.publisher(for: .searchPopupShown)) { _ in
+            viewModel.refreshApplications()
+            isSearchFieldFocused = true
+        }
         .onReceive(NotificationCenter.default.publisher(for: .rebuildIndex)) { _ in
             viewModel.rebuildIndex()
         }

@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import AppKit
 
 struct FileItem: Identifiable {
     let id: String      // path-based stable ID
@@ -23,6 +24,7 @@ struct ContentFileItem: Identifiable {
 @MainActor
 class SearchViewModel: ObservableObject {
     @Published var searchText: String = ""
+    @Published var selectedPath: String?
     @Published var displayItems: [FileItem] = []
     @Published var totalMatches: Int = 0
     @Published var isScanning: Bool = false
@@ -59,6 +61,7 @@ class SearchViewModel: ObservableObject {
     private var cachedResults: [MEFileResult] = []
     private var loadedCount: Int = 0
     private var searchGeneration: UInt64 = 0
+    private var completedSearchText: String?
     private static let guiSessionId: UInt64 = 1
 
     private static let pageSize: Int = 100
@@ -101,11 +104,16 @@ class SearchViewModel: ObservableObject {
                 self?.onSearchOptionsChanged()
             }
         }
+        refreshApplications()
         startIncremental()
     }
 
     private func onSearchOptionsChanged() {
-        guard scanComplete, !searchText.isEmpty, !isContentSearch else { return }
+        guard !searchText.isEmpty, !isContentSearch else { return }
+        completedSearchText = nil
+        filenameItems = []
+        cachedResults = []
+        presentFilenameResults()
         searchTask?.cancel()
         searchGeneration &+= 1
         bridge.cancelSession(Self.guiSessionId)
@@ -193,10 +201,84 @@ class SearchViewModel: ObservableObject {
         startIncremental()
     }
 
+    // This small cache is independent of the broad index and its writer lock.
+    private var applications: [FileItem] = []
+    private var lastApplicationRefresh = Date.distantPast
+    private var refreshingApplications = false
+    private var filenameItems: [FileItem] = []
+
+    func refreshApplications() {
+        guard !refreshingApplications, Date().timeIntervalSince(lastApplicationRefresh) > 60 else { return }
+        refreshingApplications = true
+        lastApplicationRefresh = Date()
+        Task.detached { [weak self] in
+            let manager = FileManager.default
+            let roots = ["/Applications", "/System/Applications",
+                         manager.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+            let catalogue = InstalledApplicationCatalog.load(roots: roots)
+            await MainActor.run {
+                guard let self else { return }
+                self.applications = catalogue
+                self.refreshingApplications = false
+                if !self.searchText.isEmpty && !self.isContentSearch { self.presentFilenameResults() }
+            }
+        }
+    }
+
+    private func applicationMatches() -> [FileItem] {
+        let text = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !text.isEmpty, !searchOptions.hasActiveOptions,
+              text.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:*?[]{}()|!<>\"")) == nil,
+              !text.split(whereSeparator: { $0.isWhitespace }).contains(where: {
+                  ["and", "or", "not"].contains(String($0))
+              }) else { return [] }
+        return InstalledApplicationCatalog.matches(text, in: applications)
+    }
+
+    private func presentFilenameResults() {
+        var seen = Set<String>()
+        displayItems = (applicationMatches() + filenameItems).filter { seen.insert($0.id).inserted }
+        if !displayItems.contains(where: { $0.id == selectedPath }) { selectedPath = displayItems.first?.id }
+        totalMatches = max(cachedResults.count, displayItems.count)
+    }
+
+    func moveSelection(_ delta: Int) {
+        guard !displayItems.isEmpty else { return }
+        let current = displayItems.firstIndex { $0.id == selectedPath } ?? 0
+        selectedPath = displayItems[min(max(current + delta, 0), displayItems.count - 1)].id
+    }
+
+    static func open(_ item: FileItem) {
+        let url = URL(fileURLWithPath: item.path).appendingPathComponent(item.name)
+        if item.name.lowercased().hasSuffix(".app") {
+            // Launch the actual bundle while retaining its logical installed path
+            // in results. System apps such as Safari use Cryptex symlinks.
+            NSWorkspace.shared.openApplication(at: url.resolvingSymlinksInPath(), configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                DispatchQueue.main.async {
+                    if error == nil { AppDelegate.shared?.hideSearchWindow() }
+                    else { NSSound.beep() }
+                }
+            }
+        } else if NSWorkspace.shared.open(url) {
+            AppDelegate.shared?.hideSearchWindow()
+        } else { NSSound.beep() }
+    }
+
+    func openFirstResult() {
+        guard !isContentSearch, !searchText.isEmpty,
+              let item = displayItems.first(where: { $0.id == selectedPath }) ?? displayItems.first,
+              completedSearchText == searchText || applicationMatches().contains(where: { $0.id == item.id }) else { return }
+        Self.open(item)
+    }
+
     func onSearchTextChanged() {
         searchTask?.cancel()
         recentTask?.cancel()
         searchGeneration &+= 1
+        completedSearchText = nil
+        filenameItems = []
+        cachedResults = []
+        selectedPath = nil
         isLoadingMore = false
         let text = searchText
 
@@ -227,6 +309,7 @@ class SearchViewModel: ObservableObject {
             return
         }
         showingRecent = false
+        presentFilenameResults()
 
         let lowerText = text.lowercased()
         if lowerText.hasPrefix("infile:") {
@@ -294,10 +377,12 @@ class SearchViewModel: ObservableObject {
 
             await MainActor.run { [weak self] in
                 guard let self, self.searchGeneration == gen else { return }
+                self.completedSearchText = keyword
                 self.cachedResults = results
                 self.loadedCount = firstPageCount
-                self.displayItems = items
-                self.totalMatches = totalCount
+                self.filenameItems = items
+                self.presentFilenameResults()
+                self.totalMatches = max(totalCount, self.displayItems.count)
                 self.queryTimeMs = elapsed
             }
         }
@@ -362,7 +447,8 @@ class SearchViewModel: ObservableObject {
                     self?.isLoadingMore = false
                     return
                 }
-                self.displayItems.append(contentsOf: newItems)
+                self.filenameItems.append(contentsOf: newItems)
+                self.presentFilenameResults()
                 self.loadedCount = nextEnd
                 self.isLoadingMore = false
             }
@@ -517,5 +603,52 @@ class SearchViewModel: ObservableObject {
         searchText = suggestion
         ghostSuggestion = nil
         historyStore.recordQuery(suggestion)
+    }
+}
+
+// Filesystem-only app discovery: hidden application aliases are still launchers.
+// This pure helper is also compiled directly by the catalogue regression tests.
+enum InstalledApplicationCatalog {
+    static func load(roots: [String]) -> [FileItem] {
+        let manager = FileManager.default
+        var applications: [FileItem] = []
+        var visited = Set<String>()
+        func visit(_ directory: URL) {
+            let resolved = directory.resolvingSymlinksInPath().path
+            guard visited.insert(resolved).inserted,
+                  let children = try? manager.contentsOfDirectory(at: directory,
+                      includingPropertiesForKeys: [.isDirectoryKey, .isHiddenKey], options: []) else { return }
+            for child in children {
+                if child.pathExtension.lowercased() == "app" {
+                    guard manager.fileExists(atPath: child.path) else { continue }
+                    applications.append(FileItem(id: child.path, index: UInt32.max,
+                        name: child.lastPathComponent, path: child.deletingLastPathComponent().path,
+                        type: 5, size: 0, modTime: 0))
+                } else if let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isHiddenKey]),
+                          values.isDirectory == true, values.isHidden != true {
+                    visit(child)
+                }
+            }
+        }
+        roots.forEach { visit(URL(fileURLWithPath: $0)) }
+        return applications
+    }
+
+    static func matches(_ query: String, in applications: [FileItem]) -> [FileItem] {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let words = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !words.isEmpty else { return [] }
+        func rank(_ item: FileItem) -> Int {
+            let name = (item.name as NSString).deletingPathExtension.lowercased()
+            return name == text ? 0 : name.hasPrefix(text) ? 1 : 2
+        }
+        return applications.filter { item in
+            words.allSatisfy { item.name.lowercased().contains($0) }
+        }.sorted {
+            if rank($0) != rank($1) { return rank($0) < rank($1) }
+            if $0.name != $1.name { return $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            if ($0.path == "/Applications") != ($1.path == "/Applications") { return $0.path == "/Applications" }
+            return $0.id < $1.id
+        }
     }
 }

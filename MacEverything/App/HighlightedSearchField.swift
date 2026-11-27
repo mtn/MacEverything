@@ -163,6 +163,8 @@ struct HighlightedSearchField: NSViewRepresentable {
     var ghostSuggestion: String?
     var isFocused: FocusState<Bool>.Binding
     var onTab: (() -> Bool)?
+    var onMove: ((Int) -> Void)? = nil
+    var onEnter: (() -> Void)?
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -200,6 +202,15 @@ struct HighlightedSearchField: NSViewRepresentable {
 
         // Tab key handling
         textView.onTabKey = context.coordinator.handleTab
+        textView.onEnterKey = context.coordinator.handleEnter
+        textView.onMoveKey = { context.coordinator.parent.onMove?($0) }
+        context.coordinator.showObserver = NotificationCenter.default.addObserver(
+            forName: .searchPopupShown, object: nil, queue: .main
+        ) { [weak textView] note in
+            guard let textView, note.object as? NSWindow === textView.window else { return }
+            textView.window?.makeFirstResponder(textView)
+            textView.selectAll(nil)
+        }
 
         // Placeholder
         textView.placeholderString = placeholder
@@ -212,6 +223,8 @@ struct HighlightedSearchField: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? HighlightedNSTextView else { return }
+
+        context.coordinator.parent = self
 
         // Update text if externally changed (e.g., clear button, ghost suggestion accept)
         if textView.string != text {
@@ -240,6 +253,10 @@ struct HighlightedSearchField: NSViewRepresentable {
         var parent: HighlightedSearchField
         weak var textView: NSTextView?
         var isUpdatingFromSwiftUI = false
+        var showObserver: NSObjectProtocol?
+        deinit {
+            if let showObserver { NotificationCenter.default.removeObserver(showObserver) }
+        }
 
         init(_ parent: HighlightedSearchField) {
             self.parent = parent
@@ -265,6 +282,10 @@ struct HighlightedSearchField: NSViewRepresentable {
 
         func handleTab() -> Bool {
             return parent.onTab?() ?? false
+        }
+
+        func handleEnter() {
+            parent.onEnter?()
         }
 
         func applyHighlighting(_ textView: NSTextView) {
@@ -311,14 +332,34 @@ struct HighlightedSearchField: NSViewRepresentable {
 
 class HighlightedNSTextView: NSTextView {
     var onTabKey: (() -> Bool)?
+    var onMoveKey: ((Int) -> Void)?
+    var onEnterKey: (() -> Void)?
     var placeholderString: String = ""
     var ghostSuggestion: String? {
         didSet { needsDisplay = true }
     }
 
     override func keyDown(with event: NSEvent) {
+        if hasMarkedText() {
+            super.keyDown(with: event)
+            return
+        }
+        let unmodified = event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+        if unmodified && event.keyCode == 53 {
+            AppDelegate.shared?.hideSearchWindow()
+            return
+        }
+        if unmodified && (event.keyCode == 125 || event.keyCode == 126) {
+            onMoveKey?(event.keyCode == 125 ? 1 : -1)
+            return
+        }
+        if (event.keyCode == 36 || event.keyCode == 76),
+           unmodified {
+            onEnterKey?()
+            return
+        }
         // Handle Tab key for ghost suggestion
-        if event.keyCode == 48 { // Tab key
+        if unmodified && event.keyCode == 48 { // Tab key
             if let handler = onTabKey, handler() {
                 return // Tab was consumed by ghost suggestion
             }

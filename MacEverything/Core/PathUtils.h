@@ -1,12 +1,42 @@
 #pragma once
 #include <string>
 #include <cstdlib>
+#include <fstream>
+#include <vector>
+#include <algorithm>
 #include <sys/utsname.h>
 #include <sys/types.h>
 #include <sys/sysctl.h>
 
 /// Pure C++ path/OS utilities — no ObjC/Foundation dependency.
 namespace PathUtils {
+
+inline std::string normalizeIndexPath(const std::string& input) {
+    std::string path = input;
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    const std::string dataPrefix = "/System/Volumes/Data/";
+    if (path.compare(0, dataPrefix.size(), dataPrefix) != 0) return path;
+    static const auto firmlinks = [] {
+        std::vector<std::pair<std::string, std::string>> mappings;
+        std::ifstream file("/usr/share/firmlinks");
+        std::string logical, physical;
+        while (file >> logical >> physical) {
+            if (logical.empty() || logical[0] != '/' || physical.empty() || physical[0] == '/') continue;
+            mappings.emplace_back("/System/Volumes/Data/" + physical, logical);
+        }
+        std::sort(mappings.begin(), mappings.end(), [](const auto& a, const auto& b) {
+            return a.first.size() > b.first.size();
+        });
+        return mappings;
+    }();
+    for (const auto& [physical, logical] : firmlinks) {
+        if (path == physical || (path.size() > physical.size() &&
+            path.compare(0, physical.size(), physical) == 0 && path[physical.size()] == '/')) {
+            return logical + path.substr(physical.size());
+        }
+    }
+    return path;
+}
 
 /// Get "~/Library/Caches/com.maceverything.app" expanded.
 inline std::string getDefaultCachePath() {

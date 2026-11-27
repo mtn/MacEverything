@@ -3,6 +3,40 @@
 #include "RescanDebounce.h"
 #include "Logger.h"
 #include <sys/stat.h>
+#include <optional>
+
+static bool confirmedRemoval(bool exists, int error, FSEventStreamEventFlags flags) {
+    return !exists && (error == ENOENT || error == ENOTDIR) &&
+        (flags & (kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed));
+}
+
+static bool changedDirectory(FSEventStreamEventFlags flags) {
+    return (flags & kFSEventStreamEventFlagItemIsDir) &&
+        (flags & (kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved | kFSEventStreamEventFlagItemRenamed));
+}
+
+static std::optional<std::vector<FileRecord>> scanEventSubtree(const std::string& dir) {
+    struct stat st;
+    if (lstat(dir.c_str(), &st) != 0) {
+        if (errno == ENOENT || errno == ENOTDIR) return std::vector<FileRecord>{};
+        return std::nullopt;
+    }
+    size_t slash = dir.rfind('/');
+    bool appBundle = S_ISDIR(st.st_mode) && me::toLower(dir).ends_with(".app");
+    std::vector<FileRecord> records;
+    if (!appBundle) {
+        DirectoryScanner scanner;
+        scanner.scan(dir);
+        if (scanner.getStats().errorCount.load() > 0) return std::nullopt;
+        records = scanner.takeResults();
+    }
+    if (slash != std::string::npos && slash + 1 < dir.size()) {
+        uint8_t type = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? (appBundle ? 5 : 2) : S_ISLNK(st.st_mode) ? 3 : 4;
+        records.push_back({dir.substr(slash + 1), slash == 0 ? "/" : dir.substr(0, slash), type,
+            S_ISREG(st.st_mode) ? static_cast<uint64_t>(st.st_size) : 0, st.st_mtime, st.st_ino, static_cast<int32_t>(st.st_dev)});
+    }
+    return records;
+}
 
 // ═══════════════════════════════════════════════════════
 //  FSEvents application (replay path)
@@ -15,6 +49,7 @@ void ServiceEngine::applyFSEvents(
     // Collect all mutation ops first, then apply in a single batch lock
     std::vector<SearchEngine::MutationOp> ops;
     ops.reserve(events.size());
+    std::vector<std::string> rescanDirs;
 
     // Content index updates are collected separately (they use their own lock)
     std::vector<std::pair<std::string, bool>> contentUpdates; // path, isRemove
@@ -25,13 +60,12 @@ void ServiceEngine::applyFSEvents(
 
         if (isInsideAppBundle(path)) continue;
 
-        bool itemRemoved = (flags & kFSEventStreamEventFlagItemRemoved) != 0;
-        bool itemRenamed = (flags & kFSEventStreamEventFlagItemRenamed) != 0;
-
         struct stat st;
         bool exists = (lstat(path.c_str(), &st) == 0);
+        int statError = exists ? 0 : errno;
+        if (changedDirectory(flags)) rescanDirs.push_back(path);
 
-        if (itemRemoved || (itemRenamed && !exists)) {
+        if (confirmedRemoval(exists, statError, flags)) {
             contentUpdates.push_back({path, true});
             ops.push_back({SearchEngine::MutationOp::REMOVE, path, {}});
         } else if (exists) {
@@ -75,6 +109,10 @@ void ServiceEngine::applyFSEvents(
 
     // Apply all search engine mutations in a single lock acquisition
     engine->batchMutate(std::move(ops));
+    for (const auto& dir : mergeRescanPaths({}, rescanDirs)) {
+        auto fresh = scanEventSubtree(dir);
+        if (fresh) engine->batchRescanPrefix(dir, std::move(*fresh));
+    }
 }
 
 // ═══════════════════════════════════════════════════════
@@ -93,7 +131,7 @@ void ServiceEngine::startMonitoring() {
         if (home) cacheExclusion = std::string(home) + "/Library/Caches/com.maceverything.app";
     }
     if (!cacheExclusion.empty()) {
-        watcher_->setExclusionPaths({cacheExclusion});
+        watcher_->setExclusionPaths({cacheExclusion, config_.logPath});
     }
 
     watcher_->start(root, [this](std::vector<FileSystemWatcher::Event> events) {
@@ -119,13 +157,12 @@ void ServiceEngine::startMonitoring() {
                 continue;
             }
 
-            bool itemRemoved = (flags & kFSEventStreamEventFlagItemRemoved) != 0;
-            bool itemRenamed = (flags & kFSEventStreamEventFlagItemRenamed) != 0;
-
             struct stat st;
             bool exists = (lstat(path.c_str(), &st) == 0);
+            int statError = exists ? 0 : errno;
+            if (changedDirectory(flags)) rescanDirs.push_back(path);
 
-            if (itemRemoved || (itemRenamed && !exists)) {
+            if (confirmedRemoval(exists, statError, flags)) {
                 contentUpdates.push_back({path, true});
                 ops.push_back({SearchEngine::MutationOp::REMOVE, path, {}});
                 changed = true;
@@ -307,17 +344,16 @@ void ServiceEngine::flushPendingRescans() {
 void ServiceEngine::rescanSubtree(const std::string& dir) {
     auto engine = safeEngine();
     if (!engine) return;
+    // Objective-C blocks capture reference parameters as references. Own the
+    // pathname before the caller's debounce set goes out of scope.
+    const std::string scanDir = dir;
 
     dispatch_async(mutationQueue_, ^{
         if (shuttingDown_.load(std::memory_order_relaxed)) return;
 
-        auto scanner = std::make_shared<DirectoryScanner>();
-        scanner->scan(dir);
-        auto freshRecords = scanner->takeResults();
-
-        if (shuttingDown_.load(std::memory_order_relaxed)) return;
-
-        engine->batchRescanPrefix(dir, std::move(freshRecords));
+        auto freshRecords = scanEventSubtree(scanDir);
+        if (!freshRecords || shuttingDown_.load(std::memory_order_relaxed)) return;
+        engine->batchRescanPrefix(scanDir, std::move(*freshRecords));
 
         // Compact if tombstones exceed 30%
         uint32_t total = engine->recordCount();

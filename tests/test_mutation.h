@@ -82,6 +82,33 @@ static void runMutationTests() {
     res = engine.query("fresh.go");
     check(res.size() == 1, "updateByPath new path: queryable");
 
+    // Metadata churn must not tombstone/reinsert unchanged filenames.
+    uint32_t metadataIdx = engine.indexForPath("/new/path/fresh.go");
+    uint32_t beforeMetadataCount = engine.recordCount();
+    engine.updateByPath("/new/path/fresh.go", {"fresh.go", "/new/path", 1, 77, 9000, 123, 456});
+    check(engine.indexForPath("/new/path/fresh.go") == metadataIdx, "metadata update preserves record identity");
+    check(engine.recordCount() == beforeMetadataCount, "metadata update creates no tombstones");
+    auto metadata = engine.getRecord(metadataIdx);
+    check(metadata.size == 77 && metadata.modTime == 9000 && metadata.inode == 123 && metadata.devId == 456,
+          "metadata update preserves all current fields");
+    check(engine.recentIndices(1)[0] == metadataIdx, "metadata update refreshes recent-file order");
+    auto metadataRemap = engine.compactRecords();
+    metadata = engine.getRecord(metadataRemap.at(metadataIdx));
+    check(metadata.size == 77 && metadata.modTime == 9000, "metadata survives compaction");
+    engine.updateByPath("/new/path/fresh.go", {"fresh.go", "/new/path", 1, 78, 9001, 124, 456});
+    engine.removeByPath("/new/path/fresh.go");
+    engine.updateByPath("/new/path/fresh.go", {"fresh.go", "/new/path", 1, 99, 9002, 125, 456});
+    metadata = engine.getRecord(engine.indexForPath("/new/path/fresh.go"));
+    check(metadata.size == 99 && metadata.inode == 125, "hot metadata cache handles remove/recreate identity");
+    engine.addRecord({"fresh.go", "/new/path", 1, 101, 9003, 126, 456});
+    uint32_t newestIdentity = engine.indexForPath("/new/path/fresh.go");
+    engine.updateByPath("/new/path/fresh.go", {"fresh.go", "/new/path", 1, 102, 9004, 127, 456});
+    metadata = engine.getRecord(newestIdentity);
+    check(metadata.size == 102 && metadata.inode == 127, "hot metadata cache follows addRecord overwrite");
+    uint32_t beforeNoOp = engine.recordCount();
+    engine.updateByPath("/new/path/fresh.go", {"fresh.go", "/new/path", 1, 102, 9004, 127, 456});
+    check(engine.recordCount() == beforeNoOp, "hot metadata no-op creates no new record");
+
     // ── Mutation performance ──
     std::cout << "\n  --- Mutation Performance ---\n";
     SearchEngine perfEngine;
